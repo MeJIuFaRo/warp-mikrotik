@@ -4,7 +4,7 @@
 
 **Шлюз по умолчанию в `main` сохраняется.** Интерфейс `wg-warp` и его подключённые адреса находятся в `main`. Маршруты по умолчанию через туннель находятся в отдельной FIB-таблице `to-warp`. Через неё идут запросы роутера с явно заданным WARP-адресом источника и трафик, для которого администратор отдельно настроил выбор этой таблицы.
 
-На CHR с RouterOS 7.25.2 проверены миграция старой установки с сохранением регистрации, повторный импорт и HTTPS по IPv4 и IPv6. Для одного действующего SSTP-клиента отдельно проверено новое TCP-соединение с ответными данными через WARP. Проверка не требовала переподключать клиентов.
+На CHR с RouterOS 7.25.2 проверены миграция старой установки с сохранением регистрации, повторный импорт и HTTPS по IPv4 и IPv6. В отдельной проверке IPv4-транзита все активные SSTP-клиенты получили ответы через WARP с прямой маркировкой маршрута и общим WAN masquerade.
 
 ## Перед установкой
 
@@ -90,100 +90,94 @@
 /routing rule print detail where table="to-warp"
 ```
 
-## Дополнительно — один SSTP-клиент через WARP
-
-Применяйте этот пример вручную, отдельно от установки. Он рассчитан на IPv4 и помечает **новые** соединения одного SSTP-клиента. Подставьте его туннельный адрес вместо `192.0.2.10/32`, а вместо `<WARP_IPV4>` — IPv4 интерфейса `wg-warp` без `/32`. Список интерфейсов `SSTP` должен содержать входной интерфейс этого клиента. Если ему нужен прямой доступ к другим частным подсетям, добавьте соответствующие исключения перед маркировкой. `dst-address-type=!local` исключает адреса самого роутера.
-
-Проверьте порядок имеющихся правил. Маркировка клиента должна предшествовать правилам, которые уже выбирают маршрут для него, а специальный `src-nat` — первому общему NAT, который может совпасть. При штатном порядке `/routing settings` правило в `chain=mangle` с действием `lookup-only-in-table` ограничивает поиск для помеченного пакета таблицей `to-warp`. Селектор клиента создаётся выключенным, чтобы сначала подготовить NAT, MSS и исключение FastTrack.
-
-```routeros
-/ip firewall mangle add chain=prerouting in-interface-list=SSTP src-address=192.0.2.10/32 dst-address-type=!local connection-state=new,related connection-mark=no-mark action=mark-connection new-connection-mark=sstp-to-warp passthrough=yes disabled=yes comment="example-sstp-selector"
-/ip firewall mangle add chain=prerouting in-interface-list=SSTP src-address=192.0.2.10/32 dst-address-type=!local connection-mark=sstp-to-warp action=mark-routing new-routing-mark=to-warp passthrough=no comment="example-sstp-to-warp"
-/routing rule add chain=mangle src-address=192.0.2.10/32 routing-mark=to-warp action=lookup-only-in-table table=to-warp comment="example-sstp-to-warp"
-/ip firewall nat add chain=srcnat src-address=192.0.2.10/32 out-interface=wg-warp connection-mark=sstp-to-warp action=src-nat to-addresses=<WARP_IPV4> comment="example-sstp-to-warp"
-/ip firewall mangle add chain=forward connection-mark=sstp-to-warp protocol=tcp tcp-flags=syn tcp-mss=1241-65535 action=change-mss new-mss=1240 passthrough=yes comment="example-sstp-to-warp"
-```
-
-Исключите метку `sstp-to-warp` из FastTrack в обоих направлениях. Например, для обычного правила `fasttrack-connection` без условия по метке добавьте `connection-mark=!sstp-to-warp`. Сохраните действующие ограничения firewall для цепочки `forward`. Ответы WARP после обратного NAT используют маршрут SSTP-клиента в `main`.
-
-Включите селектор после настройки FastTrack:
-
-```routeros
-/ip firewall mangle enable [find where comment="example-sstp-selector"]
-```
-
-Создайте с SSTP-клиента новое соединение к `https://1.1.1.1/cdn-cgi/trace` и проверьте `warp=on`, счётчики mangle и `src-nat`. Старые подключения могут сохранить предыдущий NAT. [FastTrack и поток пакетов](https://manual.mikrotik.com/docs/firewall-and-quality-of-service/packet-flow-in-routeros/) · [NAT в RouterOS](https://manual.mikrotik.com/docs/firewall-and-quality-of-service/firewall/nat/)
-
-Чтобы прекратить отправлять новые соединения в WARP, отключите `example-sstp-selector`. Дайте существующим помеченным соединениям завершиться, после чего можно отключить оставшиеся правила примера и вернуть прежнее условие FastTrack. Для проверки обычного выхода установите новое соединение.
-
 ## Все клиенты из списка SSTP через WARP
 
-Этот пример направляет новые IPv4-соединения через `to-warp` по входному интерфейсу. Он подходит и для динамических SSTP-интерфейсов: когда PPP-профиль добавляет новый сеанс в список `SSTP`, правила начинают действовать и для него. Проверьте состав списка и активные сеансы:
+В этой схеме одно правило `mark-routing` выбирает таблицу `to-warp` для входящего IPv4-трафика из списка `SSTP`. Отдельная метка соединения не требуется. Ответы после обратного NAT идут к клиенту по его PPP-маршруту в `main`. Команды этого раздела выполняются вручную после установки WARP.
+
+### Интерфейсы, NAT и FastTrack
+
+1. Убедитесь, что активные SSTP-интерфейсы входят в список `SSTP`. Для динамического добавления укажите `interface-list=SSTP` в выделенном PPP-профиле этих клиентов. Проверьте также список `WAN` и существующие правила, которые на него ссылаются.
+
+   ```routeros
+   /ppp profile print proplist=name,interface-list
+   /interface list member print where list=SSTP
+   /interface list member print where list=WAN
+   /ip firewall filter print detail where in-interface-list=WAN
+   /ip firewall nat print detail where chain=srcnat
+   ```
+
+2. Используйте общий `masquerade` для выходных интерфейсов из `WAN`. В списке должны быть обычный интернет-интерфейс и `wg-warp`. С добавлением `wg-warp` на него также распространяются правила firewall для `WAN`. Если соответствующее членство или правило NAT уже есть, пропустите соответствующую команду. Если старый masquerade ограничен одним физическим интерфейсом, его можно заменить общим при сохранении прежних ограничений вашей конфигурации.
+
+   ```routeros
+   /interface list member add list=WAN interface=wg-warp
+   /ip firewall nat add chain=srcnat out-interface-list=WAN action=masquerade comment="WAN masquerade"
+   ```
+
+3. В этом варианте IPv4 FastTrack выключен для всего `forward`. Его ускоренный путь использует `main` и может обходить маркировку. Следующая команда выключает действующие правила FastTrack в этой цепочке. Уже ускоренные соединения могут сохранить прежний путь до завершения или тайм-аута. [FastTrack в RouterOS](https://manual.mikrotik.com/docs/firewall-and-quality-of-service/packet-flow-in-routeros/#fasttrack)
+
+   ```routeros
+   /ip firewall filter disable [find where chain=forward and action=fasttrack-connection and disabled=no]
+   ```
+
+### Маршрутизация и TCP MSS
+
+Добавьте правила один раз. Поместите `mark-routing` перед другими правилами `prerouting`, которые могут завершить обработку тех же пакетов. Условие `dst-address-type=!local` оставляет обращения к собственным адресам роутера в `input`. Доступ к DNS, WinBox и SSH регулируют обычные правила `input`. Для сохранения прямого доступа к сетям **за** роутером потребуются отдельные исключения.
 
 ```routeros
-/interface list member print where list=SSTP
-/ppp profile print proplist=name,interface-list
-/ppp active print proplist=name,address where service=sstp
+/ip firewall mangle add chain=prerouting in-interface-list=SSTP dst-address-type=!local action=mark-routing new-routing-mark=to-warp passthrough=no comment="SSTP WARP route"
+/ip firewall mangle add chain=forward protocol=tcp tcp-flags=syn action=change-mss new-mss=clamp-to-pmtu passthrough=yes comment="SSTP WARP MSS"
 ```
 
-Для трафика к **любому собственному IPv4-адресу MikroTik** оба правила маркировки содержат `dst-address-type=!local`. Запросы к DNS, WinBox или SSH на роутере продолжат обрабатываться цепочкой `input` с действующими правами доступа. Запрос к внешнему DNS-серверу пойдёт через WARP. Если через обычный маршрут должны быть доступны ещё и сети за роутером, задайте для них отдельные исключения.
+**Область действия MSS.** В приведённом правиле нет фильтра по интерфейсам: оно проверяет все транзитные IPv4 TCP-пакеты с флагом SYN, включая SYN-ACK. При MTU WireGuard 1280 в проверенных соединениях MSS исходящего SYN уменьшался с 1460 до 1240. В ответном SYN-ACK клиент получил 1460. Счётчик правила показывает совпадение с условиями, даже если значение MSS осталось прежним.
 
-### Настройка
-
-**Если уже работает пример для одного клиента**, расширьте его четыре правила командами ниже. Сначала подготовьте выбор таблицы, NAT и маркировку маршрута, затем расширьте селектор соединений. Существующее правило MSS и исключение FastTrack уже действуют для общей метки. Блок для новой установки в этом случае пропустите.
+Если требуется ограничение именно для пары SSTP ↔ WARP в обоих направлениях, **это отдельный вариант**. Следующие команды сужают предыдущее правило до исходящего направления и добавляют правило для обратного. При необходимости сохраните прежнее поведение для других туннелей отдельно.
 
 ```routeros
-/routing rule set [find where comment="example-sstp-to-warp" and routing-mark=to-warp] src-address=0.0.0.0/0
-/ip firewall nat set [find where comment="example-sstp-to-warp" and chain=srcnat] src-address=0.0.0.0/0
-/ip firewall mangle set [find where comment="example-sstp-to-warp" and action=mark-routing] src-address=0.0.0.0/0
-/ip firewall mangle set [find where comment="example-sstp-selector" and action=mark-connection] src-address=0.0.0.0/0
+/ip firewall mangle set [find where chain=forward and action=change-mss and comment="SSTP WARP MSS"] in-interface-list=SSTP out-interface=wg-warp
+/ip firewall mangle add chain=forward in-interface=wg-warp out-interface-list=SSTP protocol=tcp tcp-flags=syn tcp-mss=1241-65535 action=change-mss new-mss=1240 passthrough=yes comment="SSTP WARP MSS return"
 ```
 
-**Для новой установки** выполните следующий блок один раз. Подставьте в `to-addresses` IPv4-адрес `wg-warp` без длины префикса. Если на роутере уже есть общие правила NAT или другие правила маркировки, разместите правила примера перед теми, которые могут первыми обработать этот трафик.
+**Поведение при отказе.** Само `mark-routing` допускает переход к `main`, если для назначения в `to-warp` исчезнет активный маршрут. Если требуется запретить выход SSTP через обычный WAN, отдельно добавьте `/routing rule add chain=mangle routing-mark=to-warp action=lookup-only-in-table table=to-warp`. Если маршрут остаётся активным, а peer перестал отвечать, пакеты по-прежнему направляются в туннель. [Порядок выбора маршрута](https://manual.mikrotik.com/docs/user-guides/routing-and-networking-protocols/routing-decision/#routing-table-lookup)
 
-```routeros
-/routing rule add chain=mangle routing-mark=to-warp action=lookup-only-in-table table=to-warp comment="example-sstp-to-warp"
-/ip firewall nat add chain=srcnat connection-mark=sstp-to-warp out-interface=wg-warp action=src-nat to-addresses=<WARP_IPV4> comment="example-sstp-to-warp"
-/ip firewall mangle add chain=prerouting in-interface-list=SSTP dst-address-type=!local connection-state=new,related connection-mark=no-mark action=mark-connection new-connection-mark=sstp-to-warp passthrough=yes disabled=yes comment="example-sstp-selector"
-/ip firewall mangle add chain=prerouting in-interface-list=SSTP dst-address-type=!local connection-mark=sstp-to-warp action=mark-routing new-routing-mark=to-warp passthrough=no comment="example-sstp-to-warp"
-/ip firewall mangle add chain=forward connection-mark=sstp-to-warp protocol=tcp tcp-flags=syn tcp-mss=1241-65535 action=change-mss new-mss=1240 passthrough=yes comment="example-sstp-to-warp"
-```
+### Один SSTP-клиент и переход со старого примера
 
-Если включён FastTrack, исключите соединения с меткой `sstp-to-warp` из ускорения в обоих направлениях. Например, для стандартного правила `fasttrack-connection` без условия по метке можно добавить условие `connection-mark=!sstp-to-warp`. Сохраните прочие условия своего firewall. Затем включите селектор:
+Для пробного запуска добавьте `src-address=<CLIENT_IPV4>/32` только к правилу `SSTP WARP route`. Чтобы затем охватить весь список `SSTP`, установите на этом правиле `src-address=0.0.0.0/0`. Входной список и исключение локальных адресов сохраняются.
 
-```routeros
-/ip firewall mangle enable [find where comment="example-sstp-selector"]
-```
+Если ранее были установлены правила `example-sstp-…` из предыдущей версии README, сначала подготовьте общий NAT и выключите FastTrack. Затем переключите маршрутизацию на новое правило без `connection-mark`. Отключите прежнюю пару `mark-connection`/`mark-routing` и старое правило MSS с меткой соединения. Для воспроизведения варианта с обычным выходом при исчезновении маршрута отключите и прежнее строгое правило для `routing-mark=to-warp`. Учитывайте порядок правил NAT: первый пакет определяет трансляцию на всё соединение. Проверяйте результат на новых соединениях.
 
 ### Проверка по счётчикам
 
-1. Выполните команды ниже и запомните значения `PACKETS`. С SSTP-клиента откройте **новое** HTTPS-соединение к `https://1.1.1.1/cdn-cgi/trace`. Ожидается `warp=on`. Повторите команды и сравните значения.
+Снимите показания, откройте с SSTP-клиента новое HTTPS-соединение к `https://1.1.1.1/cdn-cgi/trace` и повторите команды. На клиенте ожидается `warp=on`. Должны расти счётчики `mark-routing`; счётчик `change-mss` меняется при прохождении подходящих SYN. Общий `masquerade` считает новые соединения через **все** выходы из `WAN`, поэтому его прирост сам по себе не подтверждает выход через WARP.
 
-   ```routeros
-   /ip firewall mangle print stats where comment~"^example-sstp-"
-   /ip firewall nat print stats where comment="example-sstp-to-warp"
-   ```
+```routeros
+/ip firewall mangle print stats where comment~"^SSTP WARP"
+/ip firewall nat print stats where chain=srcnat and action=masquerade and out-interface-list=WAN
+```
 
-   У селектора `mark-connection` и у `src-nat` появятся срабатывания на новых соединениях. У `mark-routing` растёт счётчик исходящих пакетов. NAT выбирается на первом пакете соединения, поэтому счётчики NAT и маршрутизации могут различаться. Правило MSS срабатывает на TCP SYN с MSS выше 1240.
+Этот блок выводит для каждого активного SSTP-клиента число текущих соединений с ответом именно через WARP. Проверяются SNAT и `reply-dst-address`, равный назначенному адресу `wg-warp`. Метка соединения для проверки не нужна.
 
-2. Проверьте **ответы по каждому активному клиенту**. Блок для RouterOS 7.25 выводит назначенный PPP-адрес и число текущих соединений с этим источником, меткой WARP, выполненным SNAT и полученным ответом.
+```routeros
+{
+    :local warpId [/ip address find where interface="wg-warp" and disabled=no and dynamic=no and comment="warp-native"]
+    :if ([:len $warpId] != 1) do={ :error "Expected one WARP IPv4 address" }
+    :local prefix [/ip address get $warpId address]
+    :local warpIP [:toip [:pick $prefix 0 [:find $prefix "/"]]]
+    :foreach session in=[/ppp active find where service=sstp] do={
+        :local clientIP [/ppp active get $session address]
+        :local replies [:len [/ip firewall connection find where src-address=$clientIP and reply-dst-address=$warpIP and srcnat=yes and seen-reply=yes]]
+        :put ($clientIP . "  WARP replied=" . $replies)
+    }
+}
+```
 
-   ```routeros
-   :foreach session in=[/ppp active find where service=sstp] do={
-       :local clientIP [/ppp active get $session address]
-       :local replies [:len [/ip firewall connection find where src-address=$clientIP and connection-mark=sstp-to-warp and srcnat=yes and seen-reply=yes]]
-       :put ($clientIP . "  replied=" . $replies)
-   }
-   ```
+У простаивающего клиента возможен ноль: это снимок conntrack. Если из туннеля приходят маршрутизируемые сети без NAT на стороне клиента, их соединения учитываются по адресам устройств LAN. Для проверки локальной доставки обратитесь с клиента к разрешённому сервису на SSTP-адресе роутера, например запросите DNS. Сразу после ответа можно проверить запись без SNAT и сверить основной шлюз с исходным.
 
-   Это снимок conntrack. У простаивающего клиента возможен ноль. Открытые до переключения соединения могут сохранять прежний NAT и FastTrack до завершения. Если за SSTP-клиентом находится маршрутизируемая LAN без NAT, её соединения учитываются по адресам устройств LAN; общий счётчик правила по входному интерфейсу включает и этот трафик. [Connection tracking в RouterOS](https://manual.mikrotik.com/docs/firewall-and-quality-of-service/connection-tracking/)
+```routeros
+/ip firewall connection print count-only where src-address=<CLIENT_IPV4> and dst-address=<ROUTER_SSTP_IP> and srcnat=no and seen-reply=yes
+/ip route print detail where routing-table=main and dst-address=0.0.0.0/0
+```
 
-3. С клиента обратитесь к разрешённому локальному сервису, например отправьте DNS-запрос на адрес SSTP-сервера. Подставьте **этот адрес** вместо `<ROUTER_SSTP_IP>`. Ожидаемый результат первой команды — `0`; второй — тот же шлюз в `main`, что и до настройки.
-
-   ```routeros
-   /ip firewall connection print count-only where connection-mark=sstp-to-warp and dst-address=<ROUTER_SSTP_IP>
-   /ip route print detail where routing-table=main and dst-address=0.0.0.0/0
-   ```
+[Connection tracking](https://manual.mikrotik.com/docs/firewall-and-quality-of-service/connection-tracking/) · [NAT](https://manual.mikrotik.com/docs/firewall-and-quality-of-service/firewall/nat/) · [Изменение MSS](https://manual.mikrotik.com/docs/firewall-and-quality-of-service/firewall/mangle/#change-mss)
 
 ## Повторный запуск и хранение ключей
 
@@ -210,5 +204,5 @@
 | Сообщение о конфликте интерфейса, таблицы, старой VRF или чужого peer | Проверьте имена, комментарии объектов и зависимости старой VRF. Для отдельной новой установки выберите свободные имена. При обновлении сохраните исходный интерфейс и JSON. |
 | Handshake отсутствует, растёт только `tx` | Проверьте разрешение имени endpoint и исходящий UDP к адресу и порту из профиля через `main`. Начните с вывода peer из раздела проверки. |
 | Handshake есть, но запрос выходит с обычного адреса | Укажите назначенный WARP-адрес в `src-address` у `/tool fetch`. Проверьте правило для этого адреса, флаг `A` и значение `immediate-gw` маршрута в `to-warp`. |
-| Запросы роутера работают, а клиент SSTP выходит напрямую | Для нового соединения проверьте интерфейс в списке `SSTP`, порядок mangle, правило `lookup-only-in-table`, исключение FastTrack и счётчик `src-nat`. |
+| Запросы роутера работают, а клиент SSTP выходит напрямую | Для нового IPv4-соединения проверьте членство интерфейса в `SSTP`, счётчик `mark-routing`, активный маршрут в `to-warp`, членство `wg-warp` в `WAN` и состояние FastTrack. В conntrack сравните `reply-dst-address` с адресом `wg-warp`. |
 | Повторный импорт сообщает о несовпадении ключей | Проверьте, относятся ли интерфейс и JSON к одному устройству. Сохраните оба объекта до восстановления из резервной копии. |
