@@ -323,7 +323,7 @@
 
     # Stage new routes disabled. An unexpected table resolution must never activate a main default.
     :if ([:len $r4] = 0) do={
-        /ip route add dst-address=0.0.0.0/0 gateway=$gateway4 check-gateway=none routing-table=$tableName disabled=yes comment=$route4Tag
+        /ip route add dst-address=0.0.0.0/0 gateway=$gateway4 check-gateway=ping routing-table=$tableName disabled=yes comment=$route4Tag
         :set r4 [/ip route find where comment=$route4Tag]
         :if (([:len $r4] = 1) && ([:tostr [/ip route get $r4 routing-table]] != $tableName) && ([/ip route get $r4 disabled])) do={ /ip route remove $r4; :error "WARP: IPv4 route resolved to another table; re-import to resume" }
     }
@@ -384,8 +384,8 @@
     :if (!$connected4) do={ :error "WARP: connected IPv4 subnet is not ready in main; re-import to resume" }
     :local currentGateway4 [:tostr [/ip route get $r4 gateway]]
     :local check4 [:tostr [/ip route get $r4 check-gateway]]
-    :if ((($currentGateway4 != $gateway4) && ($currentGateway4 != ($gateway4 . "@main"))) || (($check4 != "") && ($check4 != "none")) || ([/ip route get $r4 disabled])) do={
-        /ip route set $r4 gateway=$gateway4 check-gateway=none disabled=no
+    :if ((($currentGateway4 != $gateway4) && ($currentGateway4 != ($gateway4 . "@main"))) || ($check4 != "ping") || ([/ip route get $r4 disabled])) do={
+        /ip route set $r4 gateway=$gateway4 check-gateway=ping disabled=no
     }
     :if ([/routing rule get $s4 disabled]) do={ /routing rule set $s4 disabled=no }
     # Remove only the preflighted legacy IPv6 objects. Dynamic link-local stays with RouterOS.
