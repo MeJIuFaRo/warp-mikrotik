@@ -2,9 +2,9 @@
 # Enrolls one free consumer WARP device with Cloudflare's terms. Uses RouterOS fetch.
 # Requires WAN HTTPS, DNS, a correct clock, trusted public CAs and outbound WireGuard UDP.
 # wg-warp and its encrypted UDP socket use main. WARP defaults use the ordinary FIB to-warp.
+# WARP uses IPv4 only: 172.16.0.2/30 and a default via 172.16.0.1 in to-warp.
 # No LAN, NAT, DNS, firewall or main default routes are configured.
 # Test from this router: /tool fetch url="https://1.1.1.1/cdn-cgi/trace" src-address=<WARP IPv4> check-certificate=yes output=user
-# For IPv6 use ip-type=ipv6, src-address=<WARP IPv6> and url="https://api6.ipify.org/".
 # The account JSON is a secret. The WireGuard private key stays in the interface.
 # If an enrollment response was lost, inspect the pending interface before retrying.
 {
@@ -43,6 +43,39 @@
         }
     }
 
+    # The IPv4 subnet is fixed, so conflicts can be checked before enrollment.
+    :local addr4 172.16.0.2
+    :local source4 ($addr4 . "/32")
+    :local a4 ($addr4 . "/30")
+    :local subnet4 "172.16.0.0/30"
+    :local network4 172.16.0.0
+    :local gateway4 "172.16.0.1"
+    # Protect the new /30 before changing the interface.
+    :local overlaps do={
+        :local prefix [:tostr $2]
+        :local slash [:find $prefix "/"]
+        :local bits [:tonum [:pick $prefix ($slash + 1) [:len $prefix]]]
+        :if ($bits > 30) do={ :set bits 30 }
+        :if ($bits = 0) do={ :return true }
+        :local host [:pick $prefix 0 $slash]
+        :local shift (32 - $bits)
+        :return (($1 >> $shift) = ([:toip $host] >> $shift))
+    }
+    :foreach a in=[/ip address find where interface!=$wgName] do={
+        :local prefix [:tostr [/ip address get $a address]]
+        :local mask [:pick $prefix [:find $prefix "/"] [:len $prefix]]
+        :local otherNetwork ([:tostr [/ip address get $a network]] . $mask)
+        :if ([$overlaps $addr4 $prefix] || [$overlaps $addr4 $otherNetwork]) do={ :error "WARP: 172.16.0.0/30 overlaps another interface network" }
+    }
+    :local tunnelGateway ($wgName . "@main")
+    # An equal or more-specific route inside this /30 would conflict in main.
+    :foreach prefix in={$subnet4;"172.16.0.0/31";"172.16.0.2/31";"172.16.0.0/32";"172.16.0.1/32";$source4;"172.16.0.3/32"} do={
+        :foreach r in=[/ip route find where routing-table=main and dst-address=$prefix] do={
+            :local gw [:tostr [/ip route get $r gateway]]
+            :if ((![/ip route get $r connect]) || (($gw != $wgName) && ($gw != $tunnelGateway)) || (($prefix != $subnet4) && ($prefix != $source4))) do={ :error "WARP: conflicting IPv4 route within 172.16.0.0/30 in main" }
+        }
+    }
+
     :if ([:len $wi] = 0) do={
         :if (([:len $af] > 0) || ([:len $vi] > 0) || ([:len [/interface find where name=$wgName]] > 0)) do={
             :error "WARP: account, VRF or interface exists without its original WireGuard key"
@@ -64,7 +97,7 @@
         :local form {"key"=$pub;"key_type"="curve25519";"tunnel_type"="wireguard";"tos"=$stamp;"locale"="en_US";"model"="MikroTik RouterOS";"os_version"=([/system resource get version]);"fcm_token"="";"install_id"="";"serial_number"=""}
         :local reply
         :onerror err in={
-            :set reply [/tool fetch url=$api http-method=post check-certificate=yes http-max-redirect-count=0 http-header-field=("Content-Type: application/json," . $apiVersionHeader) http-data=[:serialize to=json value=$form options=json.no-string-conversion] output=user as-value duration=30s]
+            :set reply [/tool fetch url=$api http-method=post ip-type=ipv4 check-certificate=yes http-max-redirect-count=0 http-header-field=("Content-Type: application/json," . $apiVersionHeader) http-data=[:serialize to=json value=$form options=json.no-string-conversion] output=user as-value duration=30s]
         } do={ :error ("WARP: registration POST failed; key retained, no automatic second POST. " . $err) }
         :local device [:deserialize from=json value=($reply->"data") options=json.no-string-conversion]
         :local id ($device->"id")
@@ -85,89 +118,68 @@
     :local id ($saved->"device_id")
     :local token ($saved->"access_token")
     :if (([:len $id] = 0) || ([:len $token] = 0) || (($saved->"public_key") != $pub)) do={ :error "WARP: stored account does not match local key" }
-    :local profile [/tool fetch url=($api . "/" . $id) http-method=get check-certificate=yes http-max-redirect-count=0 http-header-field=($apiVersionHeader . ",Authorization: Bearer " . $token) output=user as-value duration=30s]
+    :local profile [/tool fetch url=($api . "/" . $id) http-method=get ip-type=ipv4 check-certificate=yes http-max-redirect-count=0 http-header-field=($apiVersionHeader . ",Authorization: Bearer " . $token) output=user as-value duration=30s]
     :local device [:deserialize from=json value=($profile->"data") options=json.no-string-conversion]
     :if ((($device->"id") != $id) || (([:len ($device->"key")] > 0) && (($device->"key") != $pub))) do={ :error "WARP: Cloudflare returned a different device" }
-    :local addr4 [:toip ($device->"config"->"interface"->"addresses"->"v4")]
-    :local addr6 [:toip6 ($device->"config"->"interface"->"addresses"->"v6")]
-    :local use6 (([:typeof $addr6] = "ip6") && (![/ipv6 settings get disable-ipv6]))
+    :if ([:toip ($device->"config"->"interface"->"addresses"->"v4")] != $addr4) do={ :error "WARP: this IPv4 gateway requires Cloudflare to assign 172.16.0.2" }
     :local peerData ($device->"config"->"peers"->0)
     :local serverKey ($peerData->"public_key")
     :local endpoint ($peerData->"endpoint")
-    :if (([:typeof $addr4] != "ip") || ([:len $serverKey] != 44)) do={ :error "WARP: incomplete WireGuard profile" }
-    :local epHost ($endpoint->"host")
-    :local useHost ([:len $epHost] > 0)
-    :if (!$useHost) do={ :set epHost ($endpoint->"v4") }
-    :if ([:len $epHost] = 0) do={ :set epHost ($endpoint->"v6") }
-    :local epPort ($endpoint->"ports"->0)
-    :if ([:len [:tostr $epPort]] = 0) do={ :set epPort 2408 }
-    :local colon
-    :if ([:pick $epHost 0 1] = "[") do={
-        :local close [:find $epHost "]"]
-        :if ([:typeof $close] != "num") do={ :error "WARP: invalid bracketed endpoint" }
-        :if (($close + 1) < [:len $epHost]) do={ :set colon ($close + 1) }
+    :if ([:len $serverKey] != 44) do={ :error "WARP: incomplete WireGuard profile" }
+    :local epPort [:tonum ($endpoint->"ports"->0)]
+    :if (([:typeof $epPort] != "num") || ($epPort < 1) || ($epPort > 65535)) do={ :set epPort 2408 }
+    :local host ($endpoint->"host")
+    :local hostPort $epPort
+    :local ep4
+    :if ([:len $host] > 0) do={
+        :local colon [:find $host ":"]
         :if ([:typeof $colon] = "num") do={
-            :if ([:pick $epHost $colon ($colon + 1)] != ":") do={ :error "WARP: invalid endpoint port separator" }
-            :if ($useHost) do={ :set epPort [:tonum [:pick $epHost ($colon + 1) [:len $epHost]]] }
+            :set hostPort [:tonum [:pick $host ($colon + 1) [:len $host]]]
+            :set host [:pick $host 0 $colon]
         }
-        :set epHost [:pick $epHost 1 $close]
-    } else={
-        :if ([:typeof [:toip6 $epHost]] != "ip6") do={
-            :set colon [:find $epHost ":"]
-            :if ([:typeof $colon] = "num") do={
-                :if ($useHost) do={ :set epPort [:tonum [:pick $epHost ($colon + 1) [:len $epHost]]] }
-                :set epHost [:pick $epHost 0 $colon]
+        :if (([:len $host] > 0) && ([:typeof $hostPort] = "num") && ($hostPort > 0) && ($hostPort <= 65535)) do={
+            :set ep4 [:toip $host]
+            :if ([:typeof $ep4] != "ip") do={
+                :onerror err in={ :set ep4 [:resolve domain-name=$host type=ipv4] } do={ :set ep4 [:toip ""] }
             }
         }
     }
-    :set epPort [:tonum $epPort]
-    :if (([:len $epHost] = 0) || ([:typeof $epPort] != "num") || ($epPort < 1) || ($epPort > 65535)) do={ :error "WARP: invalid endpoint" }
+    :if ([:typeof $ep4] = "ip") do={
+        :set epPort $hostPort
+    } else={
+        # The API's v4 field can carry a placeholder port such as :0.
+        :local fallback ($endpoint->"v4")
+        :local colon [:find $fallback ":"]
+        :if ([:typeof $colon] = "num") do={ :set fallback [:pick $fallback 0 $colon] }
+        :set ep4 [:toip $fallback]
+    }
+    :if ([:typeof $ep4] != "ip") do={ :error "WARP: no usable IPv4 endpoint in the Cloudflare profile" }
+    :local epHost [:tostr $ep4]
 
     :local peer [/interface wireguard peers find where interface=$wgName]
     :if ([:len $peer] > 0) do={
         :if ([:len $peer] != 1) do={ :error "WARP: unexpected additional peers" }
         :if ([/interface wireguard peers get $peer comment] != $tag) do={ :error "WARP: foreign peer on interface" }
     }
-    :local a4 ($addr4 . "/32")
-    :local a6 ""
-    :if ([:typeof $addr6] = "ip6") do={ :set a6 ($addr6 . "/128") }
-    :foreach a in=[/ip address find where interface=$wgName and dynamic=no] do={
-        :if (([/ip address get $a comment] != $tag) || ([:tostr [/ip address get $a address]] != $a4)) do={ :error "WARP: unexpected IPv4 address on interface" }
+    :local address4 [/ip address find where interface=$wgName]
+    :if ([:len $address4] > 1) do={ :error "WARP: unexpected additional IPv4 addresses on interface" }
+    :foreach a in=$address4 do={
+        :local prefix [:tostr [/ip address get $a address]]
+        :if (([/ip address get $a dynamic]) || ([/ip address get $a comment] != $tag) || (($prefix != $a4) && ($prefix != $source4))) do={ :error "WARP: unexpected IPv4 address on interface" }
     }
-    :foreach a in=[/ipv6 address find where interface=$wgName and dynamic=no] do={
-        :if (([/ipv6 address get $a comment] != $tag) || ([:tostr [/ipv6 address get $a address]] != $a6)) do={ :error "WARP: unexpected IPv6 address on interface" }
-    }
-    # Protect any existing local subnet or host route before wg-warp joins main.
-    :local overlaps do={
-        :local prefix [:tostr $2]
+    :local isHost6 do={
+        :local prefix [:tostr $1]
         :local slash [:find $prefix "/"]
-        :local bits [:tonum [:pick $prefix ($slash + 1) [:len $prefix]]]
-        :if ($bits = 0) do={ :return true }
-        :local host [:pick $prefix 0 $slash]
-        :local shift ($3 - $bits)
-        :if ($3 = 32) do={ :return (($1 >> $shift) = ([:toip $host] >> $shift)) }
-        :return (($1 >> $shift) = ([:toip6 $host] >> $shift))
+        :if (([:typeof $slash] != "num") || ([:pick $prefix $slash [:len $prefix]] != "/128")) do={ :return false }
+        :return ([:typeof [:toip6 [:pick $prefix 0 $slash]]] = "ip6")
     }
-    :foreach a in=[/ip address find where interface!=$wgName] do={
-        :if ([$overlaps $addr4 [/ip address get $a address] 32]) do={ :error "WARP: IPv4 overlaps another interface network" }
+    :local address6 [/ipv6 address find where interface=$wgName and dynamic=no]
+    :local source6 ""
+    :if ([:len $address6] > 1) do={ :error "WARP: unexpected additional IPv6 addresses on interface" }
+    :foreach a in=$address6 do={
+        :set source6 [:tostr [/ipv6 address get $a address]]
+        :if (([/ipv6 address get $a comment] != $tag) || (![$isHost6 $source6])) do={ :error "WARP: foreign static IPv6 address on interface" }
     }
-    :if ($use6) do={
-        :foreach a in=[/ipv6 address find where interface!=$wgName] do={
-            :if ([$overlaps $addr6 [/ipv6 address get $a address] 128]) do={ :error "WARP: IPv6 overlaps another interface network" }
-        }
-    }
-    :local tunnelGateway ($wgName . "@main")
-    :foreach r in=[/ip route find where routing-table=main and dst-address=$a4] do={
-        :local gw [:tostr [/ip route get $r gateway]]
-        :if ((![/ip route get $r dynamic]) || (($gw != $wgName) && ($gw != $tunnelGateway))) do={ :error "WARP: conflicting host route for WARP IPv4 in main" }
-    }
-    :if ($use6) do={
-        :foreach r in=[/ipv6 route find where routing-table=main and dst-address=$a6] do={
-            :local gw [:tostr [/ipv6 route get $r gateway]]
-            :if ((![/ipv6 route get $r dynamic]) || (($gw != $wgName) && ($gw != $tunnelGateway))) do={ :error "WARP: conflicting host route for WARP IPv6 in main" }
-        }
-    }
-
     # A preceding VRF must not claim wg-warp after the owned legacy VRF is removed.
     :local seenMain false
     :foreach v in=[/ip vrf find where disabled=no] do={
@@ -267,15 +279,32 @@
     } else={
         :if (([:len $r4] > 0) || ([:len $r6] > 0) || ([:len $s4] > 0) || ([:len $s6] > 0)) do={ :error "WARP: managed route or rule exists without its FIB" }
     }
+    :foreach r in=$r6 do={
+        :local gw [:tostr [/ipv6 route get $r gateway]]
+        :if (([/ipv6 route get $r dynamic]) || ([:tostr [/ipv6 route get $r routing-table]] != $tableName) || ([:tostr [/ipv6 route get $r dst-address]] != "::/0") || (($gw != $wgName) && ($gw != $tunnelGateway))) do={ :error "WARP: managed IPv6 default has unexpected settings" }
+    }
+    :foreach r in=[/ipv6 route find where dynamic=no] do={
+        :if (($r != [:pick $old6 0]) && ($r != [:pick $r6 0])) do={
+            :local gw [:tostr [/ipv6 route get $r gateway]]
+            :local scope ("%" . $wgName)
+            :local zone [:find ($gw . ",") ($scope . ",")]
+            :if (([:tostr [/ipv6 route get $r routing-table]] = $tableName) || ($gw = $wgName) || ($gw = $tunnelGateway) || ([:typeof $zone] = "num") || ([:typeof [:find $gw ($scope . "@")]] = "num")) do={ :error "WARP: foreign static IPv6 route depends on the tunnel" }
+        }
+    }
     :foreach rule in=[/routing rule find] do={
         :local source [:tostr [/routing rule get $rule src-address]]
-        :if ((($source = $a4) && ($rule != [:pick $s4 0])) || ($use6 && ($source = $a6) && ($rule != [:pick $s6 0]))) do={ :error "WARP: a foreign routing rule matches the WARP source address" }
+        :if ((($source = $source4) && ($rule != [:pick $s4 0])) || (($source6 != "") && ($source = $source6) && ($rule != [:pick $s6 0]))) do={ :error "WARP: a foreign routing rule matches the WARP source address" }
+        :if (($rule != [:pick $s6 0]) && ([:tostr [/routing rule get $rule table]] = $tableName)) do={
+            :local dst [:tostr [/routing rule get $rule dst-address]]
+            :if (([:typeof [:find $source ":"]] = "num") || ([:typeof [:find $dst ":"]] = "num")) do={ :error "WARP: a foreign IPv6 routing rule uses the tunnel table" }
+        }
     }
     :foreach rule in=$s4 do={
-        :if (([:tostr [/routing rule get $rule table]] != $tableName) || ([:tostr [/routing rule get $rule src-address]] != $a4) || ([/routing rule get $rule action] != "lookup-only-in-table")) do={ :error "WARP: managed IPv4 source rule has unexpected settings" }
+        :if (([:tostr [/routing rule get $rule table]] != $tableName) || ([:tostr [/routing rule get $rule src-address]] != $source4) || ([/routing rule get $rule action] != "lookup-only-in-table")) do={ :error "WARP: managed IPv4 source rule has unexpected settings" }
     }
     :foreach rule in=$s6 do={
-        :if (([:tostr [/routing rule get $rule table]] != $tableName) || ([:tostr [/routing rule get $rule src-address]] != $a6) || ([/routing rule get $rule action] != "lookup-only-in-table")) do={ :error "WARP: managed IPv6 source rule has unexpected settings" }
+        :local source [:tostr [/routing rule get $rule src-address]]
+        :if (([:tostr [/routing rule get $rule table]] != $tableName) || (![$isHost6 $source]) || (($source6 != "") && ($source != $source6)) || ([/routing rule get $rule action] != "lookup-only-in-table")) do={ :error "WARP: managed IPv6 source rule has unexpected settings" }
     }
 
     :if ([:len $fi] = 0) do={
@@ -294,30 +323,17 @@
 
     # Stage new routes disabled. An unexpected table resolution must never activate a main default.
     :if ([:len $r4] = 0) do={
-        /ip route add dst-address=0.0.0.0/0 gateway=$tunnelGateway routing-table=$tableName disabled=yes comment=$route4Tag
+        /ip route add dst-address=0.0.0.0/0 gateway=$gateway4 check-gateway=none routing-table=$tableName disabled=yes comment=$route4Tag
         :set r4 [/ip route find where comment=$route4Tag]
         :if (([:len $r4] = 1) && ([:tostr [/ip route get $r4 routing-table]] != $tableName) && ([/ip route get $r4 disabled])) do={ /ip route remove $r4; :error "WARP: IPv4 route resolved to another table; re-import to resume" }
     }
     :if (([:len $r4] != 1) || ([:tostr [/ip route get $r4 routing-table]] != $tableName) || ([:tostr [/ip route get $r4 dst-address]] != "0.0.0.0/0")) do={ :error "WARP: could not verify the staged IPv4 route" }
-    :if ($use6 && ([:len $r6] = 0)) do={
-        /ipv6 route add dst-address=::/0 gateway=$tunnelGateway routing-table=$tableName disabled=yes comment=$route6Tag
-        :set r6 [/ipv6 route find where comment=$route6Tag]
-        :if (([:len $r6] = 1) && ([:tostr [/ipv6 route get $r6 routing-table]] != $tableName) && ([/ipv6 route get $r6 disabled])) do={ /ipv6 route remove $r6; :error "WARP: IPv6 route resolved to another table; re-import to resume" }
-    }
-    :if ($use6 && (([:len $r6] != 1) || ([:tostr [/ipv6 route get $r6 routing-table]] != $tableName) || ([:tostr [/ipv6 route get $r6 dst-address]] != "::/0"))) do={ :error "WARP: could not verify the staged IPv6 route" }
-
     # These rules select only packets explicitly sourced from the tunnel's own addresses.
     :if ([:len $s4] = 0) do={
-        /routing rule add src-address=$a4 action=lookup-only-in-table table=$tableName disabled=yes comment=$rule4Tag
+        /routing rule add src-address=$source4 action=lookup-only-in-table table=$tableName disabled=yes comment=$rule4Tag
         :set s4 [/routing rule find where comment=$rule4Tag]
     }
-    :if (([:len $s4] != 1) || ([:tostr [/routing rule get $s4 table]] != $tableName) || ([:tostr [/routing rule get $s4 src-address]] != $a4)) do={ :error "WARP: could not verify the staged IPv4 source rule" }
-    :if ($use6 && ([:len $s6] = 0)) do={
-        /routing rule add src-address=$a6 action=lookup-only-in-table table=$tableName disabled=yes comment=$rule6Tag
-        :set s6 [/routing rule find where comment=$rule6Tag]
-    }
-    :if ($use6 && (([:len $s6] != 1) || ([:tostr [/routing rule get $s6 table]] != $tableName) || ([:tostr [/routing rule get $s6 src-address]] != $a6))) do={ :error "WARP: could not verify the staged IPv6 source rule" }
-
+    :if (([:len $s4] != 1) || ([:tostr [/routing rule get $s4 table]] != $tableName) || ([:tostr [/routing rule get $s4 src-address]] != $source4)) do={ :error "WARP: could not verify the staged IPv4 source rule" }
     :if ([:len $vi] > 0) do={
         :if ([:len $old4] > 0) do={ /ip route remove $old4 }
         :if ([:len $old6] > 0) do={ /ipv6 route remove $old6 }
@@ -338,12 +354,14 @@
         }
     }
     :if (!$inMain) do={ :error "WARP: WireGuard link is not ready in main; re-import to resume" }
-    :if ([:len [/ip address find where interface=$wgName and address=$a4]] = 0) do={ /ip address add interface=$wgName address=$a4 comment=$tag }
-    :if ($use6 && ([:len [/ipv6 address find where interface=$wgName and address=$a6]] = 0)) do={
-        /ipv6 address add interface=$wgName address=$a6 advertise=no comment=$tag
+    :if ([:len $address4] = 0) do={
+        /ip address add interface=$wgName address=$a4 network=$network4 comment=$tag
+    } else={
+        :if (([:tostr [/ip address get $address4 address]] != $a4) || ([:tostr [/ip address get $address4 network]] != [:tostr $network4]) || ([/ip address get $address4 disabled])) do={
+            /ip address set $address4 address=$a4 network=$network4 disabled=no
+        }
     }
     :local allowed "0.0.0.0/0"
-    :if ($use6) do={ :set allowed "0.0.0.0/0,::/0" }
     :if ([:len $peer] = 0) do={
         /interface wireguard peers add interface=$wgName public-key=$serverKey endpoint-address=$epHost endpoint-port=$epPort allowed-address=$allowed persistent-keepalive=25s comment=$tag
     } else={
@@ -353,16 +371,26 @@
             /interface wireguard peers set $peer disabled=no public-key=$serverKey endpoint-address=$epHost endpoint-port=$epPort allowed-address=$allowed persistent-keepalive=25s
         }
     }
-    :local gateway4 [:tostr [/ip route get $r4 gateway]]
-    :if ((($gateway4 != $wgName) && ($gateway4 != $tunnelGateway)) || ([/ip route get $r4 disabled])) do={ /ip route set $r4 gateway=$tunnelGateway disabled=no }
-    :if ([/routing rule get $s4 disabled]) do={ /routing rule set $s4 disabled=no }
-    :if ($use6) do={
-        :local gateway6 [:tostr [/ipv6 route get $r6 gateway]]
-        :if ((($gateway6 != $wgName) && ($gateway6 != $tunnelGateway)) || ([/ipv6 route get $r6 disabled])) do={ /ipv6 route set $r6 gateway=$tunnelGateway disabled=no }
-        :if ([/routing rule get $s6 disabled]) do={ /routing rule set $s6 disabled=no }
-    } else={
-        :if (([:len $r6] = 1) && (![/ipv6 route get $r6 disabled])) do={ /ipv6 route set $r6 disabled=yes }
-        :if (([:len $s6] = 1) && (![/routing rule get $s6 disabled])) do={ /routing rule set $s6 disabled=yes }
+    :local connected4 false
+    :for tick from=1 to=20 do={
+        :if (!$connected4) do={
+            :foreach r in=[/ip route find where routing-table=main and dst-address=$subnet4 and active and connect] do={
+                :local gw [:tostr [/ip route get $r gateway]]
+                :if (($gw = $wgName) || ($gw = $tunnelGateway)) do={ :set connected4 true }
+            }
+            :if (!$connected4) do={ :delay 250ms }
+        }
     }
-    :put ("WARP: " . $wgName . " in main, FIB=" . $tableName . ", IPv4=" . $addr4 . ", IPv6=" . $addr6 . ", IPv6 configured=" . $use6 . ", endpoint=" . $epHost . ":" . $epPort)
+    :if (!$connected4) do={ :error "WARP: connected IPv4 subnet is not ready in main; re-import to resume" }
+    :local currentGateway4 [:tostr [/ip route get $r4 gateway]]
+    :local check4 [:tostr [/ip route get $r4 check-gateway]]
+    :if ((($currentGateway4 != $gateway4) && ($currentGateway4 != ($gateway4 . "@main"))) || (($check4 != "") && ($check4 != "none")) || ([/ip route get $r4 disabled])) do={
+        /ip route set $r4 gateway=$gateway4 check-gateway=none disabled=no
+    }
+    :if ([/routing rule get $s4 disabled]) do={ /routing rule set $s4 disabled=no }
+    # Remove only the preflighted legacy IPv6 objects. Dynamic link-local stays with RouterOS.
+    :if ([:len $s6] > 0) do={ /routing rule remove $s6 }
+    :if ([:len $r6] > 0) do={ /ipv6 route remove $r6 }
+    :if ([:len $address6] > 0) do={ /ipv6 address remove $address6 }
+    :put ("WARP: " . $wgName . " in main, FIB=" . $tableName . ", IPv4=" . $a4 . ", IPv4 gateway=" . $gateway4 . ", endpoint=" . $epHost . ":" . $epPort)
 }
