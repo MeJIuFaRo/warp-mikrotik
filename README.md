@@ -27,7 +27,7 @@
 **2. Загрузите проверенную версию.** Ссылка привязана к конкретному коммиту. Команда сохраняет файл в `Files` под именем `warp-native.rsc`. Если у вас там своя копия с правками, сначала сохраните её под другим именем.
 
 ```routeros
-/tool fetch url="https://raw.githubusercontent.com/MeJIuFaRo/warp-mikrotik/167b9478635cbb8bcfc333b077045b32e3200194/warp-native.rsc" check-certificate=yes dst-path=warp-native.rsc
+/tool fetch url="https://raw.githubusercontent.com/MeJIuFaRo/warp-mikrotik/fc561cd8bcd9d5fe5222698edf0c39763af9830f/warp-native.rsc" check-certificate=yes dst-path=warp-native.rsc
 ```
 
 **3. Проверьте SHA-512 и импортируйте файл.** Вставьте блок целиком. При несовпадении суммы выполнение остановится до импорта.
@@ -35,7 +35,7 @@
 ```routeros
 {
     :local src [/file get [find where name="warp-native.rsc"] contents]
-    :local expected "1442bfb81806f77c075faf09ee9a96e3660c1cd007b86818fe160ee42bb3b1626004eccde15b0ee7fb00ab44da728d109c936a0bdb5ae3f4d586d73ddffe7036"
+    :local expected "077fdf2cb9fb1fc9bbfa65d7be3cb7dcfaf77ce2951c94790bd88fb7bd3293b479e93df8a778d311ea0fe61027ae17536be43fa0213a13f003433d28ce921207"
     :if ([:convert $src from=raw to=hex transform=sha512] != $expected) do={ :error "SHA-512 mismatch" }
     /import file-name=warp-native.rsc
 }
@@ -51,7 +51,7 @@
 |---|---|
 | `wg-warp` | WireGuard с MTU 1280. Локальный UDP-порт выбирается начиная с 52870 с пропуском портов, занятых другими WireGuard-интерфейсами. Зашифрованные пакеты к Cloudflare выходят через `main`. |
 | Peer Cloudflare | Публичный ключ берётся из профиля зарегистрированного устройства. Для endpoint используется IPv4 из профиля или A-записи имени. Интервал keepalive — 25 секунд. Разрешённый адрес внутри туннеля — `0.0.0.0/0`. |
-| `to-warp` | Отдельная FIB-таблица с маршрутом `0.0.0.0/0` через `gateway=172.16.0.1` с `check-gateway=none`. Активный маршрут разрешается как `immediate-gw=172.16.0.1%wg-warp`. |
+| `to-warp` | Отдельная FIB-таблица с маршрутом `0.0.0.0/0` через `gateway=172.16.0.1` с `check-gateway=ping`. Активный маршрут разрешается как `immediate-gw=172.16.0.1%wg-warp`. |
 | Адрес и правило выбора пути | На `wg-warp` в `main` настроен IPv4 `172.16.0.2/30`. Правило выбирает `to-warp` через `lookup-only-in-table` только для источника `172.16.0.2/32`. |
 | `wg-warp-account.json` | ID устройства, токен доступа и публичный ключ. При наличии `flash/` файл записывается туда, иначе в корень `Files`. Приватный ключ хранится в самом WireGuard-интерфейсе. |
 
@@ -81,14 +81,18 @@
 :put ([/tool fetch url="https://www.google.com/generate_204" ip-type=ipv4 src-address=172.16.0.2 check-certificate=yes output=user as-value]->"code")
 ```
 
-Состояние peer, маршрутов и правил можно проверить локально. После запросов ожидаются недавний `last-handshake`, рост `rx` и `tx`, флаг `A` у маршрута IPv4 по умолчанию в `to-warp` и `immediate-gw=172.16.0.1%wg-warp`. В `main` будет видна подключённая сеть `172.16.0.0/30` на `wg-warp`. Повторите команды из шага 1 и сравните маршруты по умолчанию в `main`. [Fetch в RouterOS](https://manual.mikrotik.com/docs/system-information-and-utilities/fetch/)
+Состояние peer, маршрутов и правил можно проверить локально. После запросов ожидаются недавний `last-handshake` и рост `rx` и `tx`. При доступном шлюзе у маршрута по умолчанию в `to-warp` ожидаются `check-gateway=ping`, флаг `A` и `immediate-gw=172.16.0.1%wg-warp`. В `main` будет видна подключённая сеть `172.16.0.0/30` на `wg-warp`. Повторите команду из шага 1 и сравните маршрут по умолчанию в `main`. [Fetch в RouterOS](https://manual.mikrotik.com/docs/system-information-and-utilities/fetch/)
 
 ```routeros
 /interface wireguard peers print detail proplist=interface,endpoint-address,current-endpoint-address,endpoint-port,last-handshake,rx,tx where interface="wg-warp"
 /ip route print detail where routing-table=main and dst-address=172.16.0.0/30
-/ip route print detail where routing-table="to-warp"
+/ip route print detail where routing-table="to-warp" and dst-address=0.0.0.0/0
+/routing nexthop print detail where address=172.16.0.1
 /routing rule print detail where table="to-warp"
+/ping 172.16.0.1 src-address=172.16.0.2 interface=wg-warp count=3
 ```
+
+`check-gateway=ping` проверяет ICMP-ответ внутреннего шлюза `172.16.0.1`. При успешной проверке RouterOS показывает для этого шлюза флаг `R` и `gw-check-ok=yes` в `/routing nexthop`. Для проверки выхода в интернет используйте HTTPS-запросы выше. Проверка маршрута использует действующие общие таймеры RouterOS. [Проверка шлюза в RouterOS](https://manual.mikrotik.com/docs/user-guides/routing-and-networking-protocols/routing-decision/#nexthop-lookup)
 
 ## Все клиенты из списка SSTP через WARP
 
@@ -137,7 +141,7 @@
 /ip firewall mangle add chain=forward in-interface=wg-warp out-interface-list=SSTP protocol=tcp tcp-flags=syn tcp-mss=1241-65535 action=change-mss new-mss=1240 passthrough=yes comment="SSTP WARP MSS return"
 ```
 
-**Поведение при отказе.** Само `mark-routing` допускает переход к `main`, если для назначения в `to-warp` исчезнет активный маршрут. Если требуется запретить выход SSTP через обычный WAN, отдельно добавьте `/routing rule add chain=mangle routing-mark=to-warp action=lookup-only-in-table table=to-warp`. Если маршрут остаётся активным, а peer перестал отвечать, пакеты по-прежнему направляются в туннель. [Порядок выбора маршрута](https://manual.mikrotik.com/docs/user-guides/routing-and-networking-protocols/routing-decision/#routing-table-lookup)
+**Поведение при отказе.** Если `172.16.0.1` перестанет отвечать на проверочные ICMP-запросы, RouterOS может снять флаг `A` у маршрута в `to-warp`. При отсутствии другого активного маршрута к назначению и строгого правила для метки `to-warp` помеченный SSTP-трафик может выйти через `main`. Если шлюз отвечает, а внешний ресурс недоступен, маршрут может остаться активным и трафик продолжит идти в туннель. Чтобы запретить SSTP выход через обычный WAN, отдельно добавьте `/routing rule add chain=mangle routing-mark=to-warp action=lookup-only-in-table table=to-warp`. [Порядок выбора маршрута](https://manual.mikrotik.com/docs/user-guides/routing-and-networking-protocols/routing-decision/#routing-table-lookup)
 
 ### Один SSTP-клиент и переход со старого примера
 
@@ -183,7 +187,7 @@
 
 Для повторного запуска используйте `/import file-name=warp-native.rsc`. При наличии исходного интерфейса и соответствующего файла учётной записи появится `WARP: reusing saved registration`. Скрипт сверит публичный ключ, запросит профиль у Cloudflare и продолжит настройку с сохранённой регистрацией. Для повторного импорта нужен HTTPS-доступ к API.
 
-При обновлении старого `172.16.0.2/32` импорт меняет маску управляемого адреса `wg-warp` на `/30` и переводит маршрут IPv4 по умолчанию в `to-warp` на `172.16.0.1`. Правило источника сохраняет `172.16.0.2/32`. Если вы уже изменили управляемые адрес и маршрут вручную на эти значения, следующий импорт использует их и ту же регистрацию. Сохраните комментарии объектов скрипта: они помогают отличить их от чужих записей.
+При обновлении старого `172.16.0.2/32` импорт меняет маску управляемого адреса `wg-warp` на `/30` и переводит маршрут IPv4 по умолчанию в `to-warp` на `172.16.0.1`. Правило источника сохраняет `172.16.0.2/32`. Если адрес и шлюз уже настроены, повторный импорт использует их и выставляет `check-gateway=ping` на существующем управляемом маршруте. Регистрация сохраняется. Сохраните комментарии объектов скрипта: они помогают отличить их от чужих записей.
 
 При переходе на IPv4-only импорт удаляет прежние объекты IPv6, созданные скриптом для WARP: адрес `/128` на `wg-warp`, маршрут `::/0` и правило с WARP-адресом источника. Системные параметры IPv6 и конфигурация других интерфейсов сохраняются.
 
@@ -207,6 +211,7 @@
 | `registration POST failed` или `existing key has no account file` | Посмотрите комментарий у `wg-warp` и наличие `wg-warp-account.json` в корне или в `flash/`. Если ответ потерялся, Cloudflare уже мог создать устройство. Скрипт оставляет исходный ключ и блокирует повторную регистрацию. Если есть резервная копия файла для этого ключа, восстановите её и повторите импорт. |
 | Сообщение о конфликте интерфейса, таблицы, старой VRF или чужого peer | Проверьте имена, комментарии объектов и зависимости старой VRF. Для отдельной новой установки выберите свободные имена. При обновлении сохраните исходный интерфейс и JSON. |
 | Handshake отсутствует, растёт только `tx` | Проверьте разрешение имени endpoint и исходящий UDP к адресу и порту из профиля через `main`. Начните с вывода peer из раздела проверки. |
+| У IPv4 default в `to-warp` отсутствует флаг `A` | Проверьте `check-gateway`, `immediate-gw` и ответ `172.16.0.1` на диагностический ping с источником `172.16.0.2`. |
 | Handshake есть, но запрос выходит с обычного адреса | Укажите `src-address=172.16.0.2` у `/tool fetch`. Проверьте правило `src-address=172.16.0.2/32`, флаг `A` и `immediate-gw=172.16.0.1%wg-warp` у IPv4 default в `to-warp`. |
 | Запросы роутера работают, а клиент SSTP выходит напрямую | Для нового IPv4-соединения проверьте членство интерфейса в `SSTP`, счётчик `mark-routing`, активный маршрут в `to-warp`, членство `wg-warp` в `WAN` и состояние FastTrack. В conntrack сравните `reply-dst-address` с адресом `wg-warp`. |
 | Повторный импорт сообщает о несовпадении ключей | Проверьте, относятся ли интерфейс и JSON к одному устройству. Сохраните оба объекта до восстановления из резервной копии. |
