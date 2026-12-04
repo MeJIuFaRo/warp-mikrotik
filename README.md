@@ -25,7 +25,7 @@
 **2. Загрузите проверенную версию.** Ссылка привязана к конкретному коммиту. Команда сохраняет файл в `Files` под именем `warp-native.rsc`. Если у вас там своя копия с правками, сначала сохраните её под другим именем.
 
 ```routeros
-/tool fetch url="https://raw.githubusercontent.com/MeJIuFaRo/warp-mikrtoik/e0e06d303a0fd8dffe0b926f1c712a13b8efed21/warp-native.rsc" check-certificate=yes dst-path=warp-native.rsc
+/tool fetch url="https://raw.githubusercontent.com/MeJIuFaRo/warp-mikrotik/e0e06d303a0fd8dffe0b926f1c712a13b8efed21/warp-native.rsc" check-certificate=yes dst-path=warp-native.rsc
 ```
 
 **3. Проверьте SHA-512 и импортируйте файл.** Вставьте блок целиком. При несовпадении суммы выполнение остановится до импорта.
