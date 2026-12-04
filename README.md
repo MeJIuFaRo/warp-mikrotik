@@ -116,6 +116,75 @@
 
 Чтобы прекратить отправлять новые соединения в WARP, отключите `example-sstp-selector`. Дайте существующим помеченным соединениям завершиться, после чего можно отключить оставшиеся правила примера и вернуть прежнее условие FastTrack. Для проверки обычного выхода установите новое соединение.
 
+## Все клиенты из списка SSTP через WARP
+
+Этот пример направляет новые IPv4-соединения через `to-warp` по входному интерфейсу. Он подходит и для динамических SSTP-интерфейсов: когда PPP-профиль добавляет новый сеанс в список `SSTP`, правила начинают действовать и для него. Проверьте состав списка и активные сеансы:
+
+```routeros
+/interface list member print where list=SSTP
+/ppp profile print proplist=name,interface-list
+/ppp active print proplist=name,address where service=sstp
+```
+
+Для трафика к **любому собственному IPv4-адресу MikroTik** оба правила маркировки содержат `dst-address-type=!local`. Запросы к DNS, WinBox или SSH на роутере продолжат обрабатываться цепочкой `input` с действующими правами доступа. Запрос к внешнему DNS-серверу пойдёт через WARP. Если через обычный маршрут должны быть доступны ещё и сети за роутером, задайте для них отдельные исключения.
+
+### Настройка
+
+**Если уже работает пример для одного клиента**, расширьте его четыре правила командами ниже. Сначала подготовьте выбор таблицы, NAT и маркировку маршрута, затем расширьте селектор соединений. Существующее правило MSS и исключение FastTrack уже действуют для общей метки. Блок для новой установки в этом случае пропустите.
+
+```routeros
+/routing rule set [find where comment="example-sstp-to-warp" and routing-mark=to-warp] src-address=0.0.0.0/0
+/ip firewall nat set [find where comment="example-sstp-to-warp" and chain=srcnat] src-address=0.0.0.0/0
+/ip firewall mangle set [find where comment="example-sstp-to-warp" and action=mark-routing] src-address=0.0.0.0/0
+/ip firewall mangle set [find where comment="example-sstp-selector" and action=mark-connection] src-address=0.0.0.0/0
+```
+
+**Для новой установки** выполните следующий блок один раз. Подставьте в `to-addresses` IPv4-адрес `wg-warp` без длины префикса. Если на роутере уже есть общие правила NAT или другие правила маркировки, разместите правила примера перед теми, которые могут первыми обработать этот трафик.
+
+```routeros
+/routing rule add chain=mangle routing-mark=to-warp action=lookup-only-in-table table=to-warp comment="example-sstp-to-warp"
+/ip firewall nat add chain=srcnat connection-mark=sstp-to-warp out-interface=wg-warp action=src-nat to-addresses=<WARP_IPV4> comment="example-sstp-to-warp"
+/ip firewall mangle add chain=prerouting in-interface-list=SSTP dst-address-type=!local connection-state=new,related connection-mark=no-mark action=mark-connection new-connection-mark=sstp-to-warp passthrough=yes disabled=yes comment="example-sstp-selector"
+/ip firewall mangle add chain=prerouting in-interface-list=SSTP dst-address-type=!local connection-mark=sstp-to-warp action=mark-routing new-routing-mark=to-warp passthrough=no comment="example-sstp-to-warp"
+/ip firewall mangle add chain=forward connection-mark=sstp-to-warp protocol=tcp tcp-flags=syn tcp-mss=1241-65535 action=change-mss new-mss=1240 passthrough=yes comment="example-sstp-to-warp"
+```
+
+Если включён FastTrack, исключите соединения с меткой `sstp-to-warp` из ускорения в обоих направлениях. Например, для стандартного правила `fasttrack-connection` без условия по метке можно добавить условие `connection-mark=!sstp-to-warp`. Сохраните прочие условия своего firewall. Затем включите селектор:
+
+```routeros
+/ip firewall mangle enable [find where comment="example-sstp-selector"]
+```
+
+### Проверка по счётчикам
+
+1. Выполните команды ниже и запомните значения `PACKETS`. С SSTP-клиента откройте **новое** HTTPS-соединение к `https://1.1.1.1/cdn-cgi/trace`. Ожидается `warp=on`. Повторите команды и сравните значения.
+
+   ```routeros
+   /ip firewall mangle print stats where comment~"^example-sstp-"
+   /ip firewall nat print stats where comment="example-sstp-to-warp"
+   ```
+
+   У селектора `mark-connection` и у `src-nat` появятся срабатывания на новых соединениях. У `mark-routing` растёт счётчик исходящих пакетов. NAT выбирается на первом пакете соединения, поэтому счётчики NAT и маршрутизации могут различаться. Правило MSS срабатывает на TCP SYN с MSS выше 1240.
+
+2. Проверьте **ответы по каждому активному клиенту**. Блок для RouterOS 7.25 выводит назначенный PPP-адрес и число текущих соединений с этим источником, меткой WARP, выполненным SNAT и полученным ответом.
+
+   ```routeros
+   :foreach session in=[/ppp active find where service=sstp] do={
+       :local clientIP [/ppp active get $session address]
+       :local replies [:len [/ip firewall connection find where src-address=$clientIP and connection-mark=sstp-to-warp and srcnat=yes and seen-reply=yes]]
+       :put ($clientIP . "  replied=" . $replies)
+   }
+   ```
+
+   Это снимок conntrack. У простаивающего клиента возможен ноль. Открытые до переключения соединения могут сохранять прежний NAT и FastTrack до завершения. Если за SSTP-клиентом находится маршрутизируемая LAN без NAT, её соединения учитываются по адресам устройств LAN; общий счётчик правила по входному интерфейсу включает и этот трафик. [Connection tracking в RouterOS](https://manual.mikrotik.com/docs/firewall-and-quality-of-service/connection-tracking/)
+
+3. С клиента обратитесь к разрешённому локальному сервису, например отправьте DNS-запрос на адрес SSTP-сервера. Подставьте **этот адрес** вместо `<ROUTER_SSTP_IP>`. Ожидаемый результат первой команды — `0`; второй — тот же шлюз в `main`, что и до настройки.
+
+   ```routeros
+   /ip firewall connection print count-only where connection-mark=sstp-to-warp and dst-address=<ROUTER_SSTP_IP>
+   /ip route print detail where routing-table=main and dst-address=0.0.0.0/0
+   ```
+
 ## Повторный запуск и хранение ключей
 
 Для повторного запуска используйте `/import file-name=warp-native.rsc`. При наличии исходного интерфейса и соответствующего файла учётной записи появится `WARP: reusing saved registration`. Скрипт сверит публичный ключ, запросит профиль у Cloudflare и продолжит настройку с сохранённой регистрацией. Для повторного импорта нужен HTTPS-доступ к API.
